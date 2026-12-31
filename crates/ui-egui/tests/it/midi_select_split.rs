@@ -361,22 +361,33 @@ fn the_roll_and_to_new_track_leave_the_hidden_selection_alone_while_the_popup_pr
     assert_eq!(notes(&mut h, clip), before, "the drag moved notes");
 }
 
-/// Undo and Redo bring back other note lists under the same clip id: the editor's selection holds
-/// positions in the lists they replaced, and To New Track would move whichever notes now sit there.
+/// Undo and Redo bring back other note lists under the same clip id: the editor's selection keeps
+/// to the notes it can tell apart by value, so it never names other notes, and a selection still
+/// waiting for its clip is dropped, as its indices belong to the lists they replaced. What the
+/// editor drops is every selection that would name other notes.
 #[test]
 fn undo_and_redo_drop_the_editors_note_selection() {
     let (mut h, clip) = harness();
     h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 120, "velocity": 10})).unwrap();
     for command in ["edit.undo", "edit.redo"] {
         h.run_steps(2);
-        let last = notes(&mut h, clip).len() - 1;
+        let before = notes(&mut h, clip);
+        let last = before.len() - 1;
         h.state_mut().midi.selected = vec![last];
         h.run_steps(2);
         assert_eq!(h.state().midi.selected, vec![last], "{command}");
-        assert!(!h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
         h.state_mut().run(command, json!({})).unwrap();
         h.run_steps(3);
-        assert!(h.state().midi.selected.is_empty(), "{command} left positions of the old note list selected");
-        assert!(h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
+        let after = notes(&mut h, clip);
+        assert_ne!(after.len(), before.len(), "{command} changed the notes");
+        let selected = h.state().midi.selected.clone();
+        assert!(selected.iter().all(|i| after.get(*i) == Some(&before[last])), "{command} left {selected:?} on other notes: {after:?}");
     }
+    // A selection waiting for its clip names positions in the list as it was.
+    let waiting = notes(&mut h, clip).len() - 1;
+    h.state_mut().midi.selected.clear();
+    h.state_mut().midi.pending = Some((soundcraft_model::ClipId(clip), vec![waiting]));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().midi.selected.is_empty(), "Undo applied a selection made for the notes it replaced");
 }
