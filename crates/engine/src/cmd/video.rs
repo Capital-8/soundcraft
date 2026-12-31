@@ -237,6 +237,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A missing movie is found again beside the session by its name, but never replaced by another movie of that name.
+    #[test]
+    fn another_movie_of_the_same_name_never_takes_a_missing_ones_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, session) = (dir.path().join("Shoot/picture.mp4"), dir.path().join("Song/s.scraft"));
+        let filed = dir.path().join("Song/Video Files");
+        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&filed).unwrap();
+        let original = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        std::fs::write(&movie, &original).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_video", &json!({"path": movie.to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": session.to_string_lossy()})).unwrap();
+        let stored = e.session().videos[0].path.clone();
+        std::fs::remove_file(&movie).unwrap();
+
+        let color = |i: usize, _: usize, _: usize| soundcraft_video::synth::frame_color(i);
+        let with = |n, w, h, fps| soundcraft_video::synth::h264_mp4_with(n, 10, w, h, fps, &color).unwrap();
+        let near = session.with_file_name("picture.mp4");
+        for (what, other) in [
+            ("one frame longer", with(31, 4, 3, 24)),
+            ("wider", with(30, 5, 3, 24)),
+            ("another frame rate", with(30, 4, 3, 25)),
+            ("no movie", b"not a movie at all".to_vec()),
+        ] {
+            std::fs::write(&near, other).unwrap();
+            let mut e = Engine::default();
+            let missing = crate::io::open_session(&mut e, &session).unwrap();
+            let v = &e.session().videos[0];
+            assert!(missing.iter().any(|m| m.contains("doesn't match this movie")), "{what}: {missing:?}");
+            assert!(v.offline.as_deref().is_some_and(|why| why.contains("doesn't match")), "{what}: {:?}", v.offline);
+            // Saved, the session still names the movie it was made with, and finds it once it is back.
+            e.execute("session.save", &json!({})).unwrap();
+            std::fs::write(&movie, &original).unwrap();
+            let mut e = Engine::default();
+            assert!(crate::io::open_session(&mut e, &session).unwrap().is_empty(), "{what}");
+            assert_eq!((&e.session().videos[0].path, &e.session().videos[0].offline), (&stored, &None), "{what}");
+            std::fs::remove_file(&movie).unwrap();
+        }
+
+        // A stored path that is refused says so, and names the file beside the session too.
+        let mut refused = e.session().clone();
+        refused.videos[0].path = "file://192.0.2.1/s/picture.mp4".into();
+        let missing = crate::io::relink_videos(&mut refused, &session);
+        assert!(missing[0].contains("not opened:") && missing[0].contains("doesn't match this movie"), "{missing:?}");
+        assert_eq!(refused.videos[0].path, "file://192.0.2.1/s/picture.mp4");
+
+        // The movie itself is found in Video Files, though another one of its name lies beside the session.
+        std::fs::write(filed.join("picture.mp4"), &original).unwrap();
+        let mut e = Engine::default();
+        assert!(crate::io::open_session(&mut e, &session).unwrap().is_empty());
+        assert!(e.session().videos[0].path.contains("Video Files") && e.session().videos[0].offline.is_none());
+    }
+
     #[test]
     fn import_video_adds_a_video_track_and_survives_save_and_open() {
         let dir = std::env::temp_dir().join(format!("sc-video-import-{}", std::process::id()));
@@ -300,7 +354,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate, None).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, crate::SrcQuality::Better, None).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -399,8 +453,14 @@ mod tests {
         assert!(r["video"].is_object() && r["audio"].is_null(), "{r}");
         assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
         assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
-        let why =
-            |path: &str| crate::io::prepare_movie(path, 48_000, None).unwrap().without_a_folder("the disk is full").audio.unwrap_err().to_string();
+        let why = |path: &str| {
+            crate::io::prepare_movie(path, 48_000, crate::SrcQuality::Better, None)
+                .unwrap()
+                .without_a_folder("the disk is full")
+                .audio
+                .unwrap_err()
+                .to_string()
+        };
         assert!(why(&movie).contains("the disk is full"));
         let silent = dir.path().join("silent.mp4");
         std::fs::write(&silent, soundcraft_video::synth::h264_mp4(3, 3).unwrap()).unwrap();
@@ -426,7 +486,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let before = read_so_far();
-        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, crate::SrcQuality::Better, None).unwrap();
         let read = read_so_far() - before;
         assert!(movie.picture.is_ok() && movie.audio.is_err());
         assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
@@ -441,7 +501,7 @@ mod tests {
         let audio = dir.path().join("Audio Files");
         let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
         let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
-        let prepared = crate::io::prepare_movie(&movie, 48_000, Some(&large)).unwrap();
+        let prepared = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
         assert_eq!(files(), 1);
         let mut e = Engine::default();
         std::fs::write(&movie, b"another file by now").unwrap();
@@ -452,7 +512,7 @@ mod tests {
 
         let (movie, _) = movie_and_talk(dir.path());
         large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(crate::io::prepare_movie(&movie, 48_000, Some(&large)).is_err());
+        assert!(crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).is_err());
         assert_eq!(files(), 0);
     }
 
@@ -472,7 +532,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate, None).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, crate::SrcQuality::Better, None).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");

@@ -252,7 +252,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             app.escape_for_main = true;
         }
         let escape = escape && !covered;
-        egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
+        egui::Frame::NONE.fill(crate::skin::backdrop(view.look).unwrap_or(ui.visuals().window_fill)).inner_margin(MARGIN).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             // The modal's layer is the main window's: it does not reach the controls here, which would still edit the session.
             ui.add_enabled_ui(!held, |ui| contents(app, ui, view, popups));
