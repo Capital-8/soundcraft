@@ -44,8 +44,8 @@ fn selected_pitches(h: &Harness<'_, SoundApp>) -> Vec<i64> {
 /// Select the first two notes, hover the roll and press Up.
 fn select_and_press_up(h: &mut Harness<'_, SoundApp>) -> (Vec<i64>, Vec<i64>) {
     h.state_mut().midi.selected = vec![0, 1];
-    let body = h.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    h.input_mut().events.push(Event::PointerMoved(pos2(body.left() + 200.0, body.top() + 60.0)));
+    let roll = h.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
+    h.input_mut().events.push(Event::PointerMoved(pos2(roll.left() + 200.0, roll.top() + 60.0)));
     h.run();
     let before = selected_pitches(h);
     h.input_mut().events.push(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
