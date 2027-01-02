@@ -12,6 +12,24 @@ fn pause_micros() -> i64 {
 }
 
 impl SoundApp {
+    /// Each frame: wake the UI for a control change the MIDI feed keeps for it, take what it
+    /// learned or moved, and wake again when a held move runs out.
+    pub(super) fn follow_midi_controls(&mut self, ctx: &egui::Context) {
+        if let Some(input) = &self.midi_inputs {
+            input.feed().set_control_wake({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+        }
+        self.note_midi_learn_escape(ctx);
+        if self.service_midi_learn() {
+            ctx.request_repaint();
+        }
+        if let Some(deadline) = self.midi_moves.iter().map(|(_, deadline)| *deadline).min_by(f64::total_cmp) {
+            ctx.request_repaint_after_secs((deadline - self.uptime).max(0.0) as f32);
+        }
+    }
+
     pub(super) fn expire_midi_moves(&mut self) {
         self.midi_moves.retain(|(_, deadline)| *deadline > self.uptime);
         if self.midi_gesture_over() && self.engine.merge_key() == Some(GESTURE_KEY) {
@@ -406,6 +424,8 @@ mod tests {
             app.advance_test_clock(std::time::Duration::from_millis(ms));
             let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
         };
+        // The first frame does the app's start-up work: real time the turn's pause is measured in.
+        frame(&mut app, 20);
         for value in 10..60 {
             feed.receive(port, &[0xb0, 71, value]);
             feed.receive(port, &[0xb0, 75, value]);
@@ -433,6 +453,8 @@ mod tests {
             let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
         };
         let volume = |app: &SoundApp| app.engine.session().track(id).unwrap().mixer.volume_db;
+        // The first frame does the app's start-up work: real time the turn's pause is measured in.
+        frame(&mut app, 20);
         feed.receive(port, &[0xb0, 71, 20]);
         frame(&mut app, 20);
         let first = volume(&app);
@@ -489,6 +511,9 @@ mod tests {
             let sends = points(&app, AutoParam::SendLevel(0));
             assert!(volumes > 0 && pans > 0 && sends > 0);
             frame(&mut app, 400);
+            // Touch lets go of each lane, which steps back to the curve it had; it writes nothing after that.
+            let (volumes, pans, sends) = (points(&app, AutoParam::Volume), points(&app, AutoParam::Pan(0)), points(&app, AutoParam::SendLevel(0)));
+            frame(&mut app, 100);
             assert_eq!(points(&app, AutoParam::Volume) > volumes, mode != "touch");
             assert_eq!(points(&app, AutoParam::Pan(0)) > pans, mode != "touch");
             assert_eq!(points(&app, AutoParam::SendLevel(0)) > sends, mode != "touch");
@@ -550,6 +575,7 @@ mod tests {
         assert_eq!(midi_learn::bindings(app.engine.session()).count(), 1);
         app.start_midi_learn(target).unwrap();
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Key {
             key: egui::Key::Escape,
@@ -576,6 +602,7 @@ mod tests {
         let target = Target { track: id, parameter: Parameter::Pan(0) };
         let original = app.engine.session().track(id).unwrap().mixer.volume_db;
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let escape = || {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -787,7 +814,11 @@ mod tests {
             app.pointer_down = false;
             frame(&mut app);
             assert_eq!(points(&app, 0) > 0, mode == "write");
-            assert_eq!(points(&app, 1) > touched, mode != "touch");
+            assert!(points(&app, 1) > touched);
+            // Touch let go of the side in that frame, and steps back to its curve; it writes nothing after that.
+            let released = points(&app, 1);
+            frame(&mut app);
+            assert_eq!(points(&app, 1) > released, mode != "touch");
         }
     }
 
@@ -863,6 +894,8 @@ mod tests {
         assert!(points(&app) > returned, "the new MIDI move latched the send again");
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"Other"})).unwrap();
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"FX"})).unwrap();
+        // The pass lets go of the send, which steps back to its curve, and writes nothing more.
+        frame(&mut app);
         let returned = points(&app);
         for _ in 0..3 {
             frame(&mut app);
@@ -891,7 +924,9 @@ mod tests {
         assert_ne!(last(&app), Some(pan(110)), "the second move lands between automation samples");
         app.run("transport.stop", json!({})).unwrap();
         frame(&mut app, 10);
-        assert_eq!(last(&app), Some(pan(110)), "Stop writes the pan's final value");
+        let lane = app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+        assert!(lane.points.iter().any(|p| p.value == pan(110)), "Stop writes the pan's final value");
+        assert_ne!(last(&app), Some(pan(110)), "and the lane then steps back to the curve it had");
         assert!(app.touched_pans.is_empty());
     }
 
@@ -913,7 +948,7 @@ mod tests {
         frame(&mut app);
         for (id, db) in [(keys, -12.0), (lead, -18.0)] {
             app.pointer_down = true;
-            app.gesture = Some(crate::Gesture::Fader { track: id, start_db: 0.0 });
+            app.gesture = Some(crate::Gesture::Fader { track: id, start_db: 0.0, record: false });
             app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0)).unwrap();
             frame(&mut app);
             app.pointer_down = false;
